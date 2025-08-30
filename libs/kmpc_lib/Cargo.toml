@@ -1,0 +1,9 @@
+[package]
+name = "kmpc_lib"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ndarray = "0.16.1"
+ndarray-linalg = "0.17"
+nalgebra = "0.33.2"

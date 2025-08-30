@@ -1,0 +1,953 @@
+use nalgebra::{Matrix6, Vector3, Vector6};
+use ndarray::{self, array, concatenate, s, stack, Array1, Array2, Axis};
+use ndarray_linalg::norm::Norm;
+use ndarray_linalg::svd::SVD; // ← 加上这一行
+use nlopt::{Algorithm, Nlopt, Target};
+use ort::session::{output, Session};
+use serde::Deserialize;
+
+use argmin::{
+    core::{CostFunction, Error, Executor, OptimizationResult, State},
+    solver::{neldermead::NelderMead, particleswarm::ParticleSwarm},
+};
+
+use libm::{atan, atan2f, cosf, sinf, sqrtf};
+use socketcan::ExtendedId;
+
+// mpcr_forward
+// @brief forward dynamics from input lengths to output position (x, y, z) in mm
+// @param inputs: Vec<f32> input lengths [L1, L2, L3] in mm
+// @return Vec<f32> output position [x, y, z] in mm
+pub fn mpcr_forward(inputs: Vec<f32>) -> Vec<f32> {
+    // Expect inputs = [L1, L2, L3] in meters.
+    let L1 = inputs[0] / 1000.0;
+    let L2 = inputs[1] / 1000.0;
+    let L3 = inputs[2] / 1000.0;
+
+    // Constants from the mechanism.
+    let r = 34.6e-3_f32; // radius in meters.
+    let c_n = 6.0_f32; // mechanism constant.
+    let bottom_height = 38e-3_f32; // initial height of the platform in meters.
+    let top_height = 42e-3_f32; // extruded height of the platform in meters.
+
+    // Fixed base angles (in radians).
+    let a1 = std::f32::consts::PI / 2.0;
+    let a2 = a1 + 2.0 * std::f32::consts::PI / 3.0;
+    let a3 = a1 + 4.0 * std::f32::consts::PI / 3.0;
+
+    // A small threshold for comparing equality.
+    let MIN: f32 = 1e-4;
+
+    // Special case: if all actuator lengths are nearly equal, the platform is vertical.
+    if (L1 - L2).abs() < MIN && (L1 - L3).abs() < MIN {
+        return vec![0.0, 0.0, (L1 + bottom_height + top_height) * 1000.0];
+    }
+
+    // --- Step 1: Compute φ ---
+    // Form the ratio K = (L1 - L2) / (L1 - L3)
+    let K = (L1 - L2) / (L1 - L3);
+    // println!("{}, {}, {}", L1, L2, L3);
+    // println!("{}", K);
+    // The derivation gives: tan(φ) = (K + 1) / (√3 * (K - 1))
+    let phi = if (K - 1.0).abs() < 1e-4 {
+        // When K is very close to 1.0
+        if K >= 1.0 {
+            std::f32::consts::FRAC_PI_2 // π/2 for K ≥ 1
+        } else {
+            -std::f32::consts::FRAC_PI_2 // -π/2 for K < 1
+        }
+    } else if K.is_infinite() {
+        if (L2 - L1) < 0.0 {
+            std::f32::consts::PI
+        } else {
+            0.0
+        }
+    } else {
+        // Standard calculation when K is not close to 1.0
+        let tan_phi = (K + 1.0) / (1.7320508075689 * (K - 1.0));
+        tan_phi.atan()
+    };
+
+    // --- Step 2: Compute ρ ---
+    // Equate the equations for L1 and L2:
+    //   L1/(ρ - r*cos(a1 - φ)) = L2/(ρ - r*cos(a2 - φ))
+    // Solving for ρ gives:
+    let mut rho = r * (L1 * libm::cosf(a2 - phi) - L2 * libm::cosf(a1 - phi)) / (L1 - L2);
+    // if rho become NaN, try L1 with L3
+    if rho.is_infinite() {
+        rho = r * (L1 * libm::cosf(a3 - phi) - L3 * libm::cosf(a1 - phi)) / (L1 - L3);
+    }
+
+    // --- Step 3: Compute θ ---
+    // Use the equation for L1:
+    //   L1 = 2*c_n*sin(θ/c_n)*(ρ - r*cos(a1 - φ))
+    // Rearranged:
+    //   sin(θ/c_n) = L1 / [2*c_n*(ρ - r*cos(a1 - φ))]
+    let denominator = 2.0 * c_n * (rho - r * libm::cosf(a1 - phi));
+    let mut sin_theta_over_cn = L1 / denominator;
+    // Clamp to the valid range for asin.
+    if sin_theta_over_cn > 1.0 {
+        sin_theta_over_cn = 1.0;
+    } else if sin_theta_over_cn < -1.0 {
+        sin_theta_over_cn = -1.0;
+    }
+    let theta = 2.0 * c_n * libm::asinf(sin_theta_over_cn);
+
+    // println!("{}, {}, {}", rho, theta, phi);
+    // z = ρ * sin(θ)
+    // x = cos(φ) * (ρ - ρ*cos(θ)) = ρ*cos(φ)*(1 - cos(θ))
+    // y = sin(φ) * (ρ - ρ*cos(θ)) = ρ*sin(φ)*(1 - cos(θ))
+    let x = rho * phi.cos() * (1.0 - theta.cos()) + top_height * theta.sin() * phi.cos();
+    let y = rho * phi.sin() * (1.0 - theta.cos()) + top_height * theta.sin() * phi.sin();
+    let z = rho * theta.sin() + top_height * theta.cos() + bottom_height;
+
+    // Return the computed Cartesian coordinates in millimeters.
+    vec![x * 1000.0, y * 1000.0, z * 1000.0]
+}
+
+#[derive(Deserialize)]
+pub struct Scalers {
+    x_mean: Vec<f32>,
+    x_scale: Vec<f32>,
+    y_mean: Vec<f32>,
+    y_scale: Vec<f32>,
+}
+
+pub struct NN_Residual<'a> {
+    pub scalers: &'a Scalers,
+    pub model: &'a Session,
+    pub target: &'a Vec<f32>,
+}
+
+impl<'a> NN_Residual<'a> {
+    pub const DIR_WEIGHT: f32 = 10.0;
+
+    fn normalize(&self, input: &Vec<f32>) -> Vec<f32> {
+        input
+            .iter()
+            .zip(self.scalers.x_mean.iter().zip(self.scalers.x_scale.iter()))
+            .map(|(&x, (&m, &s))| (x - m) / s)
+            .collect()
+    }
+
+    fn unnormalize(&self, output: &Vec<f32>) -> Vec<f32> {
+        output
+            .iter()
+            .zip(self.scalers.y_mean.iter().zip(self.scalers.y_scale.iter()))
+            .map(|(&y, (&m, &s))| y * s + m)
+            .collect()
+    }
+
+    // norm_square
+    // @brief calculate the square of sum of vector's all dimensions
+    pub fn norm_square(&self, input: &Vec<f32>) -> f32 {
+        input.iter().map(|&x| x * x).sum::<f32>()
+    }
+
+    /// norm_with_dir_weight
+    /// @brief calculate the square of sum of vector's all dimensions with direction weight
+    /// @param input: Vec<f32> error vector in R^6, vec = [pos, dir], dir should be normalized
+    /// @return f32: the square of sum of vector's all dimensions with direction weight
+    pub fn norm_with_dir_weight(input: &Vec<f32>) -> f32 {
+        // input = [x, y, z, dir_x, dir_y, dir_z]
+        let pos_square = input[0] * input[0] + input[1] * input[1] + input[2] * input[2];
+        let dir_square = input[3] * input[3] + input[4] * input[4] + input[5] * input[5];
+        pos_square + Self::DIR_WEIGHT * dir_square
+    }
+
+    /**
+     * is_exceed
+     * @brief check if the input vector exceeds the threshold, if exceeds, then return (x - 104)^2 * 10^6 or (54 - x)^2 * 10^6
+     *  if not, return 0
+     * @param input: Vec<f32> input vector to check
+     * @return Bool: true if the input vector exceeds the threshold, false otherwise
+     */
+    pub fn how_much_exceed(input: &Vec<f32>) -> f32 {
+        input
+            .iter()
+            .map(|&x| {
+                if x < 54.0 {
+                    (54.0 - x).powi(1) * 1_000_000_000.0
+                } else if x > 104.0 {
+                    (x - 104.0).powi(1) * 1_000_000_000.0
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    }
+
+    /**
+     * regular_input
+     * @brief check if the input vector is regular, i.e., all elements are within the range [54.0, 104.0]
+     *  if not, modify it to be within the range
+     *  @param input: Vec<f32> input vector to check
+     */
+    pub fn regular_input(input: &mut Vec<f32>) {
+        for i in 0..input.len() {
+            if input[i] < 54.0 {
+                input[i] = 54.0;
+            } else if input[i] > 104.0 {
+                input[i] = 104.0;
+            }
+        }
+    }
+
+    pub fn forward_NN_Residual(&self, input: &Vec<f32>) -> Vec<f32> {
+        let input_scaled = self.normalize(input);
+
+        // Create input tensor for ONNX Runtime
+        let input_array = ndarray::Array::from_shape_vec((1, 3), input_scaled)
+            .expect("Failed to reshape input array");
+
+        let input_model = ort::inputs![input_array].expect("Failed to create input");
+
+        let outputs = self
+            .model
+            .run(input_model)
+            .expect("Failed to get predictions");
+
+        // Extract the output tensor by name (replace "output" if your model uses a different name)
+        let residual_scaled = outputs
+            .get("residual")
+            .expect("Failed to get output tensor named 'output'");
+
+        let residual_scaled = residual_scaled
+            .try_extract_tensor::<f32>()
+            .expect("Failed to extract tensor")
+            .view()
+            .to_owned();
+
+        // Convert the ndarray ArrayView back to Vec
+        let residual_scaled: Vec<f32> = residual_scaled.iter().cloned().collect();
+
+        // Unnormalize the output
+        let residual = self.unnormalize(&residual_scaled);
+
+        // Run the physical model
+        let pcc = mpcr_forward(input.clone());
+        //let pcc = vec![0.0,0.0,0.0];
+
+        // Sum PCC + residual elementwise
+        let result = pcc
+            .iter()
+            .zip(residual.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+
+        result
+    }
+
+    /// forward_angle
+    /// @brief forward dynamics from input target to output direction (rotation matrix)
+    /// @param input: Vec<f32> input target position [x, y, z] in mm
+    /// @return Vec<Vec<f32>> output rotation matrix 3x3
+    pub fn forward_angle(&self, input: &Vec<f32>) -> ndarray::Array2<f32> {
+        // direction vector: cos(phi)sin(beta); sin(phi)sin(beta); cos(beta)
+        // first step: input [l1, l2, l3] unit mm, to configuration space [rho, phi, beta]
+        let l1 = input[0];
+        let l2 = input[1];
+        let l3 = input[2];
+        let l_avg = (l1 + l2 + l3) / 3.0;
+        let expr = l1 * l1 + l2 * l2 + l3 * l3 - l1 * l2 - l1 * l3 - l2 * l3;
+        let mut beta = 0.0;
+        let r = 20.0 * sqrtf(3.0) as f32; // radius in mm
+        if expr >= 0.0 {
+            beta = 2.0 * (expr.sqrt()) / (3.0 * r);
+        }
+
+        let mut phi = -atan2f(3.0 * (l2 - l3), sqrtf(3.0) * (l2 + l3 - 2.0 * l1));
+        let mut rho = 0.0;
+        if l_avg != 0.0 {
+            rho = beta / l_avg;
+        }
+
+        // second step: convert to rotation matrix
+        let mut rot_mat = ndarray::Array2::<f32>::zeros((3, 3));
+        rot_mat[[0, 0]] = cosf(beta) * cosf(phi) * cosf(phi) + sinf(phi) * sinf(phi);
+        rot_mat[[0, 1]] = (-1.0 + cosf(beta)) * cosf(phi) * sinf(phi);
+        rot_mat[[0, 2]] = sinf(beta) * cosf(phi);
+        rot_mat[[1, 0]] = rot_mat[[0, 1]];
+        rot_mat[[1, 1]] = cosf(beta) * sinf(phi) * sinf(phi) + cosf(phi) * cosf(phi);
+        rot_mat[[1, 2]] = sinf(beta) * sinf(phi);
+        rot_mat[[2, 0]] = -rot_mat[[0, 2]];
+        rot_mat[[2, 1]] = -rot_mat[[1, 2]];
+        rot_mat[[2, 2]] = cosf(beta);
+
+        rot_mat
+    }
+}
+
+/// CostFunction
+/// @brief Cost function for optimization function
+/// @param len1: Vec<f32> input lengths [L1, L2, L3] in mm
+/// @return f32: cost value, which is the root mean square error of the residual
+impl<'a> CostFunction for NN_Residual<'a> {
+    type Param = Vec<f32>;
+    type Output = f32;
+
+    fn cost(&self, len1: &Self::Param) -> Result<Self::Output, Error> {
+        let residual_result = self.forward_NN_Residual(len1);
+        // calculate root mean square error with respect to target
+        let cost = residual_result
+            .iter()
+            .zip(self.target.iter())
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum::<f32>()
+            / self.target.len() as f32;
+        let cost = cost.sqrt();
+        //println!("x: {:?} → residual: {:?} → cost: {}", x, residual_result, cost);
+        Ok(cost)
+    }
+}
+
+pub struct NN_Residual2<'a> {
+    pub scalers: &'a Scalers,
+    pub model: &'a Session,
+    pub target: &'a Vec<f32>,
+    pub module1: &'a NN_Residual<'a>, // actually only need one module since it works as a function lib
+    pub module2: &'a NN_Residual<'a>,
+}
+
+impl<'a> NN_Residual2<'a> {
+    pub const RIGID_LEN: f32 = 34.0; // unit mm
+
+    fn normalize(&self, input: &Vec<f32>) -> Vec<f32> {
+        input
+            .iter()
+            .zip(self.scalers.x_mean.iter().zip(self.scalers.x_scale.iter()))
+            .map(|(&x, (&m, &s))| (x - m) / s)
+            .collect()
+    }
+
+    fn unnormalize(&self, output: &Vec<f32>) -> Vec<f32> {
+        output
+            .iter()
+            .zip(self.scalers.y_mean.iter().zip(self.scalers.y_scale.iter()))
+            .map(|(&y, (&m, &s))| y * s + m)
+            .collect()
+    }
+
+    /// forward_NN_Residual2
+    /// @brief forward dynamics from two input lengths to output position (x, y, z) in mm
+    /// @param input1: Vec<f32> input lengths [L1, L2, L3] in mm for first module
+    /// @param input2: Vec<f32> input lengths [L1, L2, L3] in mm for second module
+    /// @return Vec<f32> output position [x, y, z] in mm
+    pub fn forward_NN_Residual2(&self, input1: &Vec<f32>, input2: &Vec<f32>) -> Vec<f32> {
+        let mut pos1 = self.module1.forward_NN_Residual(input1);
+        let rot1 = self.module1.forward_angle(input1);
+        let mut trs1 = ndarray::Array2::<f32>::zeros((4, 4));
+        // add up the rigid body length part
+        // bottom module cutdown the top module to be 34 mm
+        let ext1 = rot1
+            .dot(&ndarray::Array1::<f32>::from(vec![0.0, 0.0, -8.0]))
+            .to_vec();
+        pos1 = pos1.iter().zip(ext1.iter()).map(|(a, b)| a + b).collect();
+        // ])) + ndarray::Array1::<f32>::from(vec![0.0, 0.0, Self::RIGID_LEN + 4.0]);
+        // trs1(0:2, 0:2) = rot1;
+        for i in 0..3 {
+            for j in 0..3 {
+                trs1[[i, j]] = rot1[[i, j]];
+            }
+        }
+        // trs1(0:3, 3) = pos1;
+        for i in 0..3 {
+            trs1[[i, 3]] = pos1[i];
+        }
+        // trs1(3, 3) = 1.0;
+        trs1[[3, 3]] = 1.0 as f32;
+
+        let mut pos2 = self.module2.forward_NN_Residual(input2);
+        let rot2 = self.module2.forward_angle(input2);
+        // trs2(0:2, 0:2) = rot2;
+        let mut trs2 = ndarray::Array2::<f32>::zeros((4, 4));
+        // add up the rigid body length part
+        // top module has 34 mm base height
+        let ext2 = vec![0.0, 0.0, -4.0];
+        pos2 = pos2.iter().zip(ext2.iter()).map(|(a, b)| a + b).collect();
+        //+ rot2.dot(&ndarray::Array1::<f32>::from(vec![
+        //         0.0,
+        //         0.0,
+        //         Self::RIGID_LEN + 8.0,
+        //     ]))
+
+        for i in 0..3 {
+            for j in 0..3 {
+                trs2[[i, j]] = rot2[[i, j]];
+            }
+        }
+        // trs2(0:3, 3) = pos2;
+        for i in 0..3 {
+            trs2[[i, 3]] = pos2[i];
+        }
+        // trs2(3, 3) = 1.0;
+        trs2[[3, 3]] = 1.0 as f32;
+
+        // trs12 = trs1 * trs2;
+        let trs12 = trs1.dot(&trs2);
+
+        // return value: [pos, dir], in R^6
+        let output_length_direction = ndarray::Array1::<f32>::from(vec![
+            trs12[[0, 3]],
+            trs12[[1, 3]],
+            trs12[[2, 3]],
+            trs12[[0, 2]],
+            trs12[[1, 2]],
+            trs12[[2, 2]],
+        ]);
+
+        output_length_direction.to_vec()
+    }
+}
+
+impl<'a> CostFunction for NN_Residual2<'a> {
+    type Param = Vec<f32>;
+    type Output = f32;
+
+    fn cost(&self, len12: &Self::Param) -> Result<Self::Output, Error> {
+        let flag = NN_Residual::how_much_exceed(&len12);
+        // first calculate the err vector in R^6
+        let estimated = self.forward_NN_Residual2(&len12[0..3].to_vec(), &len12[3..6].to_vec());
+        let error: Vec<f32> = estimated
+            .iter()
+            .zip(self.target.iter())
+            .map(|(a, b)| a - b)
+            .collect();
+        let cost = NN_Residual::norm_with_dir_weight(&error) + flag;
+        println!(
+            "x: {:?} → residual: {:?} → cost: {}, f_val: {}",
+            len12, error, cost, flag
+        );
+        Ok(cost)
+    }
+}
+
+pub fn optimize_nn(initial_guess: &Vec<f32>, target: &Vec<f32>) -> Vec<f32> {
+    let model = Session::builder()
+        .expect("Can't build session")
+        .commit_from_file("libs/residual_model.onnx")
+        .expect("Can't load model");
+    let file = std::fs::File::open("libs/scalers.json").expect("Failed to open scalers.json");
+    let scalers: Scalers = serde_json::from_reader(file).expect("Failed to parse scalers.json");
+
+    let cost = NN_Residual {
+        scalers: &scalers,
+        model: &model,
+        target: target,
+    };
+
+    // create simplex with initial guess
+    let simplex = vec![
+        initial_guess.clone(),
+        vec![initial_guess[0] + 0.1, initial_guess[1], initial_guess[2]],
+        vec![initial_guess[0], initial_guess[1] + 0.1, initial_guess[2]],
+        vec![initial_guess[0], initial_guess[1], initial_guess[2] + 0.1],
+    ];
+
+    //let simplex = vec![
+    //    vec![90.0, 90.0, 90.0],
+    //    vec![90.0,  90.1,  90.0],
+    //    vec![90.0,  90.0, 90.1],
+    //    vec![90.1, 90.0, 90.0],
+    //];
+
+    let solver = NelderMead::new(simplex);
+
+    let res = Executor::new(cost, solver)
+        .configure(|state| state.max_iters(100))
+        .run();
+
+    match res {
+        Ok(result) => {
+            // Best parameter found
+            // println!("Initial guess {:?}", initial_guess);
+            let optimized = result.state().best_param.as_ref().unwrap().to_vec();
+            println!("Optimized {:?}", optimized);
+            optimized
+        }
+        Err(e) => {
+            println!("Optimization failed: {:?}", e);
+            initial_guess.clone()
+        }
+    }
+}
+
+/// optimize_nn2
+/// @brief output the lengths of the two modules that can reach the target position&direction
+/// @param target: Vec<f32> target position and direction [x, y, z, dir_x, dir_y, dir_z] in mm
+/// @param fdb: Vec<f32> initial value for the optimization, should be R^6 for 6 origami lengths
+/// @return Vec<f32> optimized lengths for the two modules [L11, L12, L13, L21, L22, L23] in mm
+pub fn optimize_nn2(target: &Vec<f32>, fdb: &Vec<f32>) -> Vec<f32> {
+    // load in the models and scalers
+    let model = Session::builder()
+        .expect("Can't build session")
+        .commit_from_file("libs/residual_model.onnx")
+        .expect("Can't load model");
+    let file = std::fs::File::open("libs/scalers.json").expect("Failed to open scalers.json");
+    let scalers: Scalers = serde_json::from_reader(file).expect("Failed to parse scalers.json");
+
+    let cost = NN_Residual2 {
+        scalers: &scalers,
+        model: &model,
+        target: target,
+        module1: &NN_Residual {
+            scalers: &scalers,
+            model: &model,
+            target: &target[0..3].to_vec(), // first 3 elements are position
+        },
+        module2: &NN_Residual {
+            scalers: &scalers,
+            model: &model,
+            target: &target[3..6].to_vec(), // last 3 elements are direction
+        },
+    };
+
+    let lower_bound = vec![54.0, 54.0, 54.0, 54.0, 54.0, 54.0]; // lower bound for the lengths
+    let upper_bound = vec![104.0, 104.0, 104.0, 104.0, 104.0, 104.0]; // upper bound for the lengths
+
+    // create simplex with initial guess
+    let temp = fdb
+        .iter()
+        .map(|&x| (x * 2.0 + 79.0 * 0.0) / 2.0)
+        .collect::<Vec<f32>>();
+    let init_param = vec![
+        temp.clone(),
+        // vec![79.0, 79.0, 79.0, 79.0, 79.0, 79.0],
+        vec![temp[0] + 0.1, temp[1], temp[2], temp[3], temp[4], temp[5]],
+        vec![temp[0], temp[1] + 0.1, temp[2], temp[3], temp[4], temp[5]],
+        vec![temp[0], temp[1], temp[2] + 0.1, temp[3], temp[4], temp[5]],
+        vec![temp[0], temp[1], temp[2], temp[3] + 0.1, temp[4], temp[5]],
+        vec![temp[0], temp[1], temp[2], temp[3], temp[4] + 0.1, temp[5]],
+        vec![temp[0], temp[1], temp[2], temp[3], temp[4], temp[5] + 0.1],
+    ];
+
+    let swarm_size = 150;
+    // let mut pso = ParticleSwarm::new((lower_bound.clone(), upper_bound.clone()), swarm_size);
+
+    let solver = NelderMead::new(init_param);
+
+    let res = Executor::new(cost, solver)
+        .configure(|state| state.max_iters(450))
+        .run();
+
+    match res {
+        Ok(result) => {
+            // Best parameter found
+            // println!("Feedback {:?}", fdb);
+            let optimized = result.state().best_param.as_ref().unwrap().to_vec();
+            // let optimized= result.state().get_best_param().as_ref().unwrap().position.clone();
+            println!("Optimized {:?}", optimized);
+            optimized
+        }
+        Err(e) => {
+            println!("Optimization failed: {:?}", e);
+            fdb.clone()
+        }
+    }
+}
+
+// jacobian2
+
+pub struct Jacobian2<'a> {
+    pub target: &'a Vec<f32>,
+}
+
+impl<'a> Jacobian2<'a> {
+    pub const RIGID_LEN0: f32 = 38.0; // unit mm
+    pub const RIGID_LEN1: f32 = 47.0; // unit mm
+    pub const RIGID_LEN2: f32 = 29.0; // unit mm
+    pub const R: f32 = 34.64; // unit mm
+
+    fn l2q(&self, input: &Vec<f32>) -> Vec<f32> {
+        let mut rho = 0.0;
+        let mut beta = 0.0;
+        if input.len() != 3 {
+            panic!("Input length must be 3 for L2Q");
+        }
+        let l1 = input[0];
+        let l2 = input[1];
+        let l3 = input[2];
+        let l_avg = (l1 + l2 + l3) / 3.0;
+        // beta
+        let mut tmp = l1 * l1 + l2 * l2 + l3 * l3 - l1 * l2 - l1 * l3 - l2 * l3;
+        if tmp < 0.0 {
+            println!("l1={}, l2={}, l3={}, tmp={}", l1, l2, l3, tmp);
+            tmp = 0.0;
+        } else {
+            beta = 2.0 * tmp.sqrt() / (3.0 * Self::R);
+        }
+        // phi
+        let phi = -((3.0 * (l2 - l3)).atan2((3.0f32.sqrt()) * (l2 + l3 - 2.0 * l1)));
+        if l_avg == 0.0 {
+            panic!("Invalid input for L2Q, l_avg is zero");
+        } else {
+            rho = beta / l_avg;
+        }
+        vec![rho, phi, beta]
+    }
+
+    fn q2rotation_matrix(&self, input: &Vec<f32>) -> ndarray::Array2<f32> {
+        let beta = input[2];
+        let phi = input[1];
+        let a = beta.cos() * phi.cos().powi(2) + phi.sin().powi(2);
+        let b = (-1.0 + beta.cos()) * phi.cos() * phi.sin();
+        let c = phi.cos() * beta.sin();
+        let d = beta.sin() * phi.sin();
+        let e = beta.cos();
+        let f = beta.cos() * phi.sin().powi(2) + phi.cos().powi(2);
+
+        array![[a, b, c], [b, f, d], [-c, -d, e]]
+    }
+
+    fn q2displacement(&self, input: &Vec<f32>) -> Vec<f32> {
+        let rho = input[0];
+        let phi = input[1];
+        let beta = input[2];
+
+        if rho.abs() < 1e-6 && beta.abs() < 1e-6 {
+            vec![0.0, 0.0, 100.0]
+        } else {
+            let base = vec![
+                (1.0 - beta.cos()) * phi.cos(),
+                (1.0 - beta.cos()) * phi.sin(),
+                beta.sin(),
+            ];
+            let ptr: Vec<f32> = base.iter().map(|v| v * (1.0 / rho)).collect();
+            ptr
+        }
+    }
+
+    fn l2trans_matrix(&self, input: &Vec<f32>) -> Array2<f32> {
+        let q = self.l2q(input);
+        let ptr = self.q2displacement(&q); // Vec<f32>, 长度 3
+        let rot = self.q2rotation_matrix(&q); // Array2<f32>, 3x3
+
+        // 初始化 4x4 矩阵为零
+        let mut trs = Array2::<f32>::zeros((4, 4));
+
+        // 填 rot 到左上角 3x3
+        for i in 0..3 {
+            for j in 0..3 {
+                trs[[i, j]] = rot[[i, j]];
+            }
+        }
+
+        // 填 ptr 到第 4 列前 3 行
+        for i in 0..3 {
+            trs[[i, 3]] = ptr[i];
+        }
+
+        // 填最后一行
+        trs[[3, 3]] = 1.0;
+
+        trs
+    }
+
+    pub fn calc_jacobian_lq(&self, euler: &Vec<f32>) -> Array2<f32> {
+        let r = Self::R;
+        let beta = euler[2];
+        let phi = euler[1];
+
+        let j = array![
+            [1.0, r * beta * phi.sin(), -r * phi.cos()],
+            [
+                1.0,
+                r * beta * (phi - 2.0 * std::f32::consts::PI / 3.0).sin(),
+                -r * (2.0 * std::f32::consts::PI / 3.0 - phi).cos()
+            ],
+            [
+                1.0,
+                r * beta * (phi - 4.0 * std::f32::consts::PI / 3.0).sin(),
+                -r * (4.0 * std::f32::consts::PI / 3.0 - phi).cos()
+            ],
+        ];
+        j
+    }
+
+    pub fn calc_jacobian_velocity(&self, euler: &Vec<f32>) -> Array2<f32> {
+        let mut rho = euler[0];
+        let phi = euler[1];
+        let mut beta = euler[2];
+
+        if beta.abs() < 1e-6 {
+            beta = 1e-6;
+        }
+        if rho.abs() < 1e-6 {
+            rho = 1e-6;
+        }
+
+        let j = array![
+            [
+                ((1.0 - beta.cos()) * phi.cos()) / beta,
+                ((-1.0 + beta.cos()) * phi.sin()) / rho,
+                (phi.cos() * (-1.0 + beta.cos() + beta * beta.sin())) / (rho * beta)
+            ],
+            [
+                ((1.0 - beta.cos()) * phi.sin()) / beta,
+                ((1.0 - beta.cos()) * phi.cos()) / rho,
+                (phi.sin() * (-1.0 + beta.cos() + beta * beta.sin())) / (rho * beta)
+            ],
+            [
+                beta.sin() / beta,
+                0.0,
+                (-beta.sin() + beta * beta.cos()) / (rho * beta)
+            ],
+        ];
+        j
+    }
+
+    pub fn calc_jacobian_angular_velocity(&self, euler: &Vec<f32>) -> Array2<f32> {
+        let phi = euler[1];
+        let beta = euler[2];
+
+        let j = array![
+            [0.0, -phi.cos() * beta.sin(), -phi.sin()],
+            [0.0, -phi.sin() * beta.sin(), phi.cos()],
+            [0.0, 1.0 - beta.cos(), 0.0],
+        ];
+        j
+    }
+
+    pub fn calc_jacobian_l2task(&self, l: &Vec<f32>) -> (Array2<f32>, Array2<f32>, Array2<f32>) {
+        let euler = self.l2q(l);
+        let j_l2q = self.calc_jacobian_lq(&euler);
+        let j_q2v = self.calc_jacobian_velocity(&euler);
+        let j_q2w = self.calc_jacobian_angular_velocity(&euler);
+        (j_l2q, j_q2v, j_q2w)
+    }
+
+    pub fn normalized_array(&self, v: &Array1<f64>) -> Array1<f64> {
+        let mut out = v.clone();
+        out[3] *= 89.0;
+        out[4] *= 89.0;
+        out[5] *= 89.0;
+        out
+    }
+
+    /// Solve ΔL via SLSQP (SQP‐style)
+    pub fn calc_delta_l_partial_optimal(
+        &self,
+        J: &Array2<f64>, // shape (6,6)
+        e: &Array1<f64>, // len = 6
+        kp: f64,
+        lambda: f64,
+        L: &Array1<f64>, // len = 6
+    ) -> Vec<f64> {
+        // 1) 容差检查
+        if e.norm_l2() < 1e-6 {
+            return vec![0.0; 6];
+        }
+
+        // 2) 维度
+        let n = 6;
+
+        // 3) 定义 Objective 函数
+        //    delta: 当前搜索点
+        //    grad:  可选梯度缓冲（这里不用就忽略）
+        //    _data: 用户数据，这里用 () 占位
+        // 假设 user_data 是 ()，所以第三个参数是 &mut ()
+        let objective = move |delta: &[f64], grad: Option<&mut [f64]>, _data: &mut ()| {
+            // 转 ndarray
+            let δ = Array1::from(delta.to_vec());
+            // 计算残差并归一化
+            let res = J.dot(&δ) - &(e * kp);
+            let normed = self.normalized_array(&res);
+            // cost = ‖normed‖² + (λ²)·‖δ‖²
+            normed.norm_l2().powi(2) + (lambda * lambda) * δ.norm_l2().powi(2)
+        };
+
+        // 然后这样调用就能对上签名了
+        let mut opt = Nlopt::new(
+            Algorithm::Slsqp,
+            6,
+            objective,
+            Target::Minimize,
+            (), // user_data
+        );
+
+        // 5) 约束与容差
+        let lb: Vec<f64> = vec![54.0; 6];
+        let ub: Vec<f64> = vec![200.0; 6];
+        opt.set_lower_bounds(&lb).unwrap();
+        opt.set_upper_bounds(&ub).unwrap();
+        opt.set_xtol_rel(1e-8).unwrap();
+        opt.set_maxeval(1000).unwrap();
+
+        // 6) 初始猜测 & 求解
+        let mut init_f64: Vec<f64> = L.iter().map(|&v| v as f64).collect();
+
+        println!(
+            "初始猜测：{:?}, 目标值：{:?}",
+            init_f64, e.to_vec()
+        );
+        // 调用 NLopt
+        let (state, value) = opt
+            .optimize(&mut init_f64) // &mut [f64]
+            .expect("NLopt failed to converge");
+
+        println!("优化结束状态：{:?}, 最优目标值：{}", state, value);
+
+        // 把 Vec<f64> 转回 Vec<f32> 并返回
+        init_f64
+    }
+
+    pub fn iteration(
+        &self,
+        l1: &Vec<f32>,
+        l2: &Vec<f32>,
+    ) -> (Array2<f32>, Array2<f32>, Array2<f32>) {
+        let trs1 = self.l2trans_matrix(l1);
+        let dir1 = trs1.slice(s![0..3, 2]).to_owned();
+        let mut trs1_rigid = trs1.clone();
+        for i in 0..3 {
+            trs1_rigid[[i, 3]] += Self::RIGID_LEN1 * dir1[i];
+        }
+        trs1_rigid[[2, 3]] += Self::RIGID_LEN0; // add the rigid body length to the z-axis
+
+        let trs2_single = self.l2trans_matrix(l2);
+        let trs2 = trs1_rigid.dot(&trs2_single);
+        let dir2 = trs2.slice(s![0..3, 2]).to_owned();
+        let mut trs2_rigid = trs2.clone();
+        for i in 0..3 {
+            trs2_rigid[[i, 3]] += Self::RIGID_LEN2 * dir2[i];
+        }
+
+        let r1 = trs1.slice(s![0..3, 0..3]).to_owned();
+        let p2 = trs2_single.slice(s![0..3, 3]).to_owned();
+
+        let (j11, jv1, jw1) = self.calc_jacobian_l2task(l1);
+        let (j22, jv2, jw2) = self.calc_jacobian_l2task(l2);
+
+        // 组装 J_vw12
+        let mut j_vw12 = Array2::<f32>::zeros((6, 6));
+        // 上半部分
+        let r1p2: Array1<f32> = r1.dot(&p2);
+        let asymm = array![
+            [0.0f32, -r1p2[2], r1p2[1]],
+            [r1p2[2], 0.0, -r1p2[0]],
+            [-r1p2[1], r1p2[0], 0.0],
+        ];
+
+        let top_left = &jv1 - &asymm.dot(&jw1);
+        let top_right = r1.dot(&jv2);
+        for i in 0..3 {
+            for j in 0..3 {
+                j_vw12[[i, j]] = top_left[[i, j]];
+                j_vw12[[i, j + 3]] = top_right[[i, j]];
+            }
+        }
+        // 下半部分
+        let bottom_left = jw1;
+        let bottom_right = r1.dot(&jw2);
+        for i in 0..3 {
+            for j in 0..3 {
+                j_vw12[[i + 3, j]] = bottom_left[[i, j]];
+                j_vw12[[i + 3, j + 3]] = bottom_right[[i, j]];
+            }
+        }
+
+        // 组装 J_LQ
+        let mut j_lq = Array2::<f32>::zeros((6, 6));
+        for i in 0..3 {
+            for j in 0..3 {
+                j_lq[[i, j]] = j11[[i, j]];
+                j_lq[[i + 3, j + 3]] = j22[[i, j]];
+            }
+        }
+
+        // 计算伪逆
+        let j_lq_pinv = pinv(&j_lq).expect("pinv failed");
+        let j_new = j_vw12.dot(&j_lq_pinv);
+        (j_new, trs1_rigid, trs2_rigid)
+    }
+}
+
+pub fn optimize_jacobian2(
+    j2: &Jacobian2,
+    target: &Vec<f32>, // ← 改成 Vec<f32>
+    fdb: &Vec<f32>,    // ← 改成 Vec<f32>
+) -> Vec<f32> {
+    // ← 返回 Vec<f32>
+    // —— STEP 0: 把输入的 Vec<f32> 转成 Array1<f64> —— //
+    let target_f64: Array1<f64> =
+        Array1::from(target.iter().map(|&v| v as f64).collect::<Vec<_>>());
+
+    // fdb 前 3 是 l1、后 3 是 l2
+    let fdb_f64: Vec<f64> = fdb.iter().map(|&v| v as f64).collect();
+    let mut l1 = Array1::from(fdb_f64[0..3].to_vec());
+    let mut l2 = Array1::from(fdb_f64[3..6].to_vec());
+
+    // —— STEP 1: 预迭代一次拿 trs2_init —— //
+    let (_, _, mut trs2) = j2.iteration(
+        &l1.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+        &l2.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+    );
+
+    // —— STEP 2: 主循环 —— //
+    for _ in 0..100 {
+        let (j_new_f32, _, trs2_curr) = j2.iteration(
+            &l1.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+            &l2.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+        );
+        trs2 = trs2_curr;
+
+        // 构造误差 e ∈ ℝ⁶ (f64)
+        let pos = trs2.slice(s![0..3, 3]).to_owned();
+        let dir = trs2.slice(s![0..3, 2]).to_owned();
+        let mut e = Array1::<f64>::zeros(6);
+        for i in 0..3 {
+            e[i] = target_f64[i] - pos[i] as f64;
+            e[i + 3] = target_f64[i + 3] - dir[i] as f64;
+        }
+        if e.norm_l2() < 1e-6 {
+            break;
+        }
+
+        // 把 j_new (f32) 转成 Array2<f64>
+        let mut j_new = Array2::<f64>::zeros((6, 6));
+        for i in 0..6 {
+            for k in 0..6 {
+                j_new[(i, k)] = j_new_f32[(i, k)] as f64;
+            }
+        }
+
+        // 拼 current = [l1; l2]
+        let mut current = Array1::<f64>::zeros(6);
+        for i in 0..3 {
+            current[i] = l1[i];
+            current[i + 3] = l2[i];
+        }
+
+        // 调用之前改好的 calc_delta_l_partial_optimal（返回 Array1<f64>）
+        let delta = j2.calc_delta_l_partial_optimal(
+            &j_new, &e, 1.15, // Kp
+            4.2,  // lambda
+            &current,
+        );
+
+        // 更新 l1, l2
+        for i in 0..3 {
+            l1[i] = delta[i];
+            l2[i] = delta[i + 3];
+        }
+        println!(
+            "Iteration: l1 = {:?}, l2 = {:?}, e = {:?}",
+            l1, l2, e
+        );
+    }
+
+    // —— STEP 3: 把最终的 [l1; l2] 拼成 Array1<f64> 然后转回 Vec<f32> —— //
+    let result_f64: Array1<f64> = concatenate(Axis(0), &[l1.view(), l2.view()]).unwrap();
+
+    // 转成 Vec<f32> 并返回
+    result_f64.iter().map(|&v| v as f32).collect()
+}
+
+pub fn pinv(a: &Array2<f32>) -> Option<Array2<f32>> {
+    let (u_opt, sigma, vt_opt) = a.svd(true, true).ok()?;
+    let u = u_opt?;
+    let vt = vt_opt?;
+    let sigma_inv = sigma.mapv(|x| if x > 1e-6 { 1.0 / x } else { 0.0 });
+    let sigma_mat = Array2::from_diag(&sigma_inv);
+    Some(vt.t().dot(&sigma_mat).dot(&u.t()))
+}

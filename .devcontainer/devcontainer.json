@@ -1,0 +1,19 @@
+// devcontainer.json
+{
+  "name": "Orange Pi CM5 Rust Development",
+  "dockerFile": "Dockerfile",
+  "context": "..",
+  "extensions": [
+    "rust-lang.rust-analyzer",
+    "ms-vscode.cpptools",
+    "ms-vscode.cmake-tools",
+    "tamasfe.even-better-toml",
+    "usernamehw.errorlens",
+    "github.copilot"
+  ],
+  "settings": {
+    "rust-analyzer.cargo.loadOutDirsFromCheck": true,
+    "cmake.configureOnOpen": true
+  },
+  // "postCreateCommand": "ORT_LIB_LOCATION=../onnxruntime-linux-aarch64-glibc2_17-Release-1.20.2/lib cargo build --release"
+}

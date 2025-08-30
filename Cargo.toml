@@ -1,0 +1,27 @@
+[package]
+name = "comm_rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socketcan = "3.5.0"
+libs = { path = "./libs" }
+sensor_lib = { path = "./libs/sensor_lib" }
+can_comm_lib = { path = "./libs/can_comm_lib" }
+kmpc_lib = { path = "./libs/kmpc_lib" }
+rand = "0.9.1"
+pid = "4.0.0"
+nalgebra = "0.33.2"
+ndarray = "0.16.1"
+csv = "1.1.6"
+
+[env]
+ORT_LIB_LOCATION="../onnxruntime-linux-aarch64-glibc2_17-Release-1.20.2/lib/"
+
+[profile.dev]
+opt-level = 3
+RUST_BACKTRACE=1
+
+[[bin]]
+name = "comm_rust"
+path = "src/main.rs"

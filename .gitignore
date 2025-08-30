@@ -1,0 +1,14 @@
+target/*
+libs/target/*
+/.idea/
+Cargo.lock
+.cproject
+/cmake-build-stm-debug/
+/cmake-build-debug/
+/.settings/
+/.vscode/
+/target/
+
+.DS_Store/
+log.txt
+data.txt

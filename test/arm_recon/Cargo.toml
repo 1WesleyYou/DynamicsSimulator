@@ -1,0 +1,8 @@
+[package]
+name = "arm_recon"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+kiss3d = "0.35.0"
+nalgebra = "0.33.2"
